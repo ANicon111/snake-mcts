@@ -1,0 +1,5 @@
+experiment,configuration,opponent,games,wins,losses,draws,win_rate_pct,mean_turns,mean_final_length,mean_avg_latency_ms,elimination_counts
+ucb1_tree,C=0.5 (0.25s),mcts,20,14,6,0,70.0,220.55,24.95,222.623,"alive:14, eliminated:6"
+ucb1_tree,"C=1.414 (default, 0.25s)",mcts,20,19,1,0,95.0,153.25,17.2,228.46,"alive:19, eliminated:1"
+ucb1_tree,C=1.414 (0.15s),mcts,20,14,5,1,70.0,210.7,22.2,134.68,"alive:14, eliminated:2, head-collision:1, snake-self-collision:3"
+ucb1_tree,C=2.0 (0.25s),mcts,20,15,4,1,75.0,228.35,24.0,219.357,"alive:15, eliminated:3, snake-self-collision:2"

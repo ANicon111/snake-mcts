@@ -44,8 +44,9 @@ def run_battlesnake_cli_match(snake_endpoint_urls: List[str]) -> None:
     os.chdir(Path(__file__).parent.resolve())
     for snake_endpoint_url in snake_endpoint_urls:
         verify_snake_server_is_reachable(snake_endpoint_url)
-
     battlesnake_cli_executable = resolve_battlesnake_cli_executable_path()
+    #battlesnake_cli_executable = "C:/Users/Alexander/go/bin/battlesnake.exe"
+
     cli_command = [
         battlesnake_cli_executable,
         "play",
