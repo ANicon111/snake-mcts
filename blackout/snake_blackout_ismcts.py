@@ -1,14 +1,46 @@
+"""
+Root-Determinized Information-Set MCTS (ISMCTS) for Battlesnake Blackout.
+
+Parameters (env vars or defaults below):
+    ISMCTS_DETERMINIZATIONS=8              # K in {4, 8, 16}
+    ISMCTS_EXPLORATION_C=1.414             # UCB1 exploration constant C
+    TOTAL_MOVE_TIME_BUDGET_SECONDS=0.25    # Wall-clock search budget (< 0.50s)
+    MAX_ITERATIONS_PER_DETERMINIZATION=0   # 0 = time-budgeted; >0 = fixed cap per K
+    ROLLOUT_HORIZON_STEPS=10               # Playout depth H
+    LOG_TO_CSV=1                           # 1 = write timestamped CSV log on /end
+    LOG_DIR=logs                           # Output folder for CSV logs
+"""
+
+import csv
 import logging
+import math
 import os
 import random
 import sys
 import time
 from collections import deque
+from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple, Union
 
 from flask import Flask, request
 from pydantic import BaseModel
+
+# CHANGE [ISMCTS]: Tunable parameters & CSV log settings
+DEFAULT_NUM_DETERMINIZATIONS = int(os.environ.get("ISMCTS_DETERMINIZATIONS", "8"))
+DEFAULT_EXPLORATION_C = float(os.environ.get("ISMCTS_EXPLORATION_C", str(math.sqrt(2.0))))
+DEFAULT_TOTAL_MOVE_TIME_BUDGET_SECONDS = float(
+    os.environ.get("TOTAL_MOVE_TIME_BUDGET_SECONDS", "0.25")
+)
+DEFAULT_MAX_ITERATIONS_PER_DETERMINIZATION = int(
+    os.environ.get("MAX_ITERATIONS_PER_DETERMINIZATION", "0")
+)
+DEFAULT_ROLLOUT_HORIZON_STEPS = int(os.environ.get("ROLLOUT_HORIZON_STEPS", "10"))
+DEFAULT_LOG_TO_CSV = os.environ.get("LOG_TO_CSV", "1").strip() == "1"
+DEFAULT_LOG_DIR = Path(
+    os.environ.get("LOG_DIR", str(Path(__file__).parent.parent.resolve() / "logs"))
+)
 
 
 class BlackoutBoardCoordinate(BaseModel):
@@ -268,14 +300,98 @@ def count_reachable_cells_via_flood_fill(
     return reachable_cell_count
 
 
+# CHANGE [ISMCTS]: Lightweight shared UCT node & root determinization sampler
+class _ISMCTSNode:
+    __slots__ = ("move", "parent", "visits", "avails", "reward", "children")
+
+    def __init__(
+        self,
+        move: Optional[CardinalDirection] = None,
+        parent: Optional["_ISMCTSNode"] = None,
+    ):
+        self.move = move
+        self.parent = parent
+        self.visits = 0
+        self.avails = 1
+        self.reward = 0.0
+        self.children: Dict[CardinalDirection, "_ISMCTSNode"] = {}
+
+
+def sample_determinized_obstacle_sets(
+    blackout_game_state: BlackoutGameState,
+    base_obstacles: Set[Tuple[int, int]],
+    num_determinizations: int,
+) -> List[Set[Tuple[int, int]]]:
+    """Place each alive occluded opponent into valid unobserved cells outside viewRadius."""
+    width = blackout_game_state.board.width
+    height = blackout_game_state.board.height
+    own_head = blackout_game_state.you.head
+    own_id = blackout_game_state.you.id
+    view_radius = blackout_game_state.game.ruleset.settings.viewRadius or 5
+    assert own_head is not None
+
+    occluded_opponents = [
+        s
+        for s in blackout_game_state.board.snakes
+        if s.id != own_id
+        and s.elimination_event is None
+        and not is_coordinate_visible_and_on_board(s.head, width, height)
+    ]
+    unobserved = [
+        (x, y)
+        for x in range(width)
+        for y in range(height)
+        if abs(x - own_head.x) + abs(y - own_head.y) > view_radius and (x, y) not in base_obstacles
+    ]
+    unobserved_set = set(unobserved)
+
+    determinizations: List[Set[Tuple[int, int]]] = []
+    for _ in range(max(1, num_determinizations)):
+        sampled = set(base_obstacles)
+        for opp in occluded_opponents:
+            free = [c for c in unobserved if c not in sampled]
+            if not free:
+                break
+            cell = random.choice(free)
+            sampled.add(cell)
+            for _seg in range(max(0, max(opp.length, 3) - 1)):
+                adj = [
+                    (cell[0] + d.delta_x, cell[1] + d.delta_y)
+                    for d in CardinalDirection
+                    if (cell[0] + d.delta_x, cell[1] + d.delta_y) in unobserved_set
+                    and (cell[0] + d.delta_x, cell[1] + d.delta_y) not in sampled
+                ]
+                if not adj:
+                    break
+                cell = random.choice(adj)
+                sampled.add(cell)
+        determinizations.append(sampled)
+    return determinizations
+
+
+def append_csv_row(csv_path: Path, headers: List[str], row: List[object]) -> None:
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not csv_path.exists()
+    with csv_path.open("a", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        if write_header:
+            writer.writerow(headers)
+        writer.writerow(row)
+
+
 class BlackoutMonteCarloTreeSearchAgent:
     def __init__(
         self,
-        total_move_time_budget_seconds: float = 0.25,
-        minimum_time_remaining_for_rollouts_seconds: float = 0.15,
+        total_move_time_budget_seconds: float = DEFAULT_TOTAL_MOVE_TIME_BUDGET_SECONDS,
+        minimum_time_remaining_for_rollouts_seconds: float = 0.05,
         rollout_budget_per_candidate_seconds: float = 0.040,
-        rollout_horizon_steps: int = 10,
+        rollout_horizon_steps: int = DEFAULT_ROLLOUT_HORIZON_STEPS,
         maximum_candidate_branches_for_rollout: int = 3,
+        num_determinizations: int = DEFAULT_NUM_DETERMINIZATIONS,
+        exploration_constant: float = DEFAULT_EXPLORATION_C,
+        max_iterations_per_determinization: int = DEFAULT_MAX_ITERATIONS_PER_DETERMINIZATION,
+        log_to_csv: bool = DEFAULT_LOG_TO_CSV,
+        log_dir: Path = DEFAULT_LOG_DIR,
     ):
         self.total_move_time_budget_seconds = total_move_time_budget_seconds
         self.minimum_time_remaining_for_rollouts_seconds = (
@@ -285,25 +401,87 @@ class BlackoutMonteCarloTreeSearchAgent:
         self.rollout_horizon_steps = rollout_horizon_steps
         self.maximum_candidate_branches_for_rollout = maximum_candidate_branches_for_rollout
         self.persistent_food_coordinates_by_game_id: Dict[str, Set[Tuple[int, int]]] = {}
+        # CHANGE [ISMCTS]: ISMCTS parameters + per-session CSV log file
+        self.num_determinizations = num_determinizations
+        self.exploration_constant = exploration_constant
+        self.max_iterations_per_determinization = max_iterations_per_determinization
+        self.log_to_csv = log_to_csv
+        session_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.csv_log_path = log_dir / f"blackout_ismcts_k{self.num_determinizations}_{session_ts}.csv"
+        self._game_metrics: Dict[str, Dict[str, List[float]]] = {}
 
     def get_agent_info_payload(self, include_name: bool = False) -> Dict[str, str]:
         agent_info_payload: Dict[str, str] = {
             "apiversion": "1",
             "author": "BattlesnakeResearch",
-            "color": "#00FF66",
+            "color": "#00BFFF",
             "head": "default",
             "tail": "default",
         }
         if include_name:
-            agent_info_payload["name"] = "Battlesnake Blackout MCTS"
+            agent_info_payload["name"] = f"Blackout ISMCTS (K={self.num_determinizations}, C={self.exploration_constant})"
         return agent_info_payload
 
     def handle_game_start(self, blackout_game_state: BlackoutGameState) -> None:
-        self.persistent_food_coordinates_by_game_id[blackout_game_state.game.id] = set()
+        game_id = blackout_game_state.game.id
+        self.persistent_food_coordinates_by_game_id[game_id] = set()
+        self._game_metrics[game_id] = {"det_ms": [], "iters": [], "depth": [], "move_ms": []}
 
     def handle_game_end(self, blackout_game_state: BlackoutGameState) -> None:
-        if blackout_game_state.game.id in self.persistent_food_coordinates_by_game_id:
-            del self.persistent_food_coordinates_by_game_id[blackout_game_state.game.id]
+        game_id = blackout_game_state.game.id
+        metrics = self._game_metrics.pop(game_id, None)
+        if self.log_to_csv and metrics and metrics["move_ms"]:
+            turns = len(metrics["move_ms"])
+            elim = (
+                blackout_game_state.you.elimination_event.cause.value
+                if blackout_game_state.you.elimination_event is not None
+                else "alive"
+            )
+            timeouts = sum(1 for ms in metrics["move_ms"] if ms > 500.0)
+            append_csv_row(
+                self.csv_log_path,
+                [
+                    "timestamp",
+                    "game_id",
+                    "turns",
+                    "final_length",
+                    "final_health",
+                    "elimination_cause",
+                    "num_determinizations",
+                    "exploration_c",
+                    "horizon_steps",
+                    "time_budget_s",
+                    "max_iters_per_det",
+                    "avg_det_overhead_ms",
+                    "avg_iterations_per_turn",
+                    "avg_max_tree_depth",
+                    "avg_move_ms",
+                    "max_move_ms",
+                    "timeouts_over_500ms",
+                ],
+                [
+                    datetime.now().isoformat(timespec="seconds"),
+                    game_id,
+                    turns,
+                    blackout_game_state.you.length,
+                    blackout_game_state.you.health if blackout_game_state.you.health is not None else 0,
+                    elim,
+                    self.num_determinizations,
+                    round(self.exploration_constant, 4),
+                    self.rollout_horizon_steps,
+                    self.total_move_time_budget_seconds,
+                    self.max_iterations_per_determinization,
+                    round(sum(metrics["det_ms"]) / turns, 3),
+                    round(sum(metrics["iters"]) / turns, 2),
+                    round(sum(metrics["depth"]) / turns, 2),
+                    round(sum(metrics["move_ms"]) / turns, 3),
+                    round(max(metrics["move_ms"]), 3),
+                    timeouts,
+                ],
+            )
+            print(f"[ISMCTS] Logged game {game_id} -> {self.csv_log_path}")
+        if game_id in self.persistent_food_coordinates_by_game_id:
+            del self.persistent_food_coordinates_by_game_id[game_id]
 
     def synchronize_persistent_food_memory(
         self,
@@ -344,7 +522,7 @@ class BlackoutMonteCarloTreeSearchAgent:
         return updated_food_coordinates
 
     def select_move(self, blackout_game_state: BlackoutGameState) -> BlackoutMoveDecision:
-        move_selection_started_timestamp = time.time()
+        move_selection_started_timestamp = time.perf_counter()
 
         known_food_coordinates = self.synchronize_persistent_food_memory(blackout_game_state)
         own_head_coordinate = blackout_game_state.you.head
@@ -396,11 +574,9 @@ class BlackoutMonteCarloTreeSearchAgent:
             else:
                 heuristic_evaluation_score += 50.0
 
-            simulated_obstacles_after_step = set(occupied_obstacle_coordinates)
-            simulated_obstacles_after_step.add(candidate_coordinate_tuple)
             reachable_space_cell_count = count_reachable_cells_via_flood_fill(
                 candidate_coordinate,
-                simulated_obstacles_after_step,
+                occupied_obstacle_coordinates,
                 board_width,
                 board_height,
                 maximum_cells_to_explore=250,
@@ -433,69 +609,128 @@ class BlackoutMonteCarloTreeSearchAgent:
         scored_candidate_moves.sort(key=lambda scored_entry: scored_entry[0], reverse=True)
         selected_best_direction = scored_candidate_moves[0][1]
 
-        elapsed_heuristic_seconds = time.time() - move_selection_started_timestamp
-        remaining_time_budget_seconds = (
-            self.total_move_time_budget_seconds - elapsed_heuristic_seconds
-        )
+        # CHANGE [ISMCTS]: Replace flat 1-ply rollouts with shared UCT across K determinizations
+        elapsed_seconds = time.perf_counter() - move_selection_started_timestamp
+        remaining_seconds = self.total_move_time_budget_seconds - elapsed_seconds
+        det_ms = 0.0
+        total_iters = 0
+        max_depth = 0
 
         if (
-            remaining_time_budget_seconds > self.minimum_time_remaining_for_rollouts_seconds
+            remaining_seconds > self.minimum_time_remaining_for_rollouts_seconds
             and len(scored_candidate_moves) > 1
         ):
-            top_candidate_branches = scored_candidate_moves[
-                : self.maximum_candidate_branches_for_rollout
-            ]
-            rollout_refined_scores: List[Tuple[float, CardinalDirection]] = []
+            det_start = time.perf_counter()
+            determinizations = sample_determinized_obstacle_sets(
+                blackout_game_state,
+                occupied_obstacle_coordinates,
+                self.num_determinizations,
+            )
+            det_ms = (time.perf_counter() - det_start) * 1000.0
 
-            for base_heuristic_score, candidate_direction in top_candidate_branches:
-                survived_simulation_count = 0
-                completed_rollout_simulations = 0
-                candidate_rollout_started_timestamp = time.time()
+            root = _ISMCTSNode()
+            deadline = move_selection_started_timestamp + self.total_move_time_budget_seconds
+            iter_cap = (
+                self.max_iterations_per_determinization * len(determinizations)
+                if self.max_iterations_per_determinization > 0
+                else 0
+            )
 
-                while (
-                    time.time() - candidate_rollout_started_timestamp
-                    < self.rollout_budget_per_candidate_seconds
-                ):
-                    completed_rollout_simulations += 1
-                    simulated_head_coordinate = BlackoutBoardCoordinate(
-                        x=own_head_coordinate.x + candidate_direction.delta_x,
-                        y=own_head_coordinate.y + candidate_direction.delta_y,
-                    )
-                    simulated_obstacle_coordinates = set(occupied_obstacle_coordinates)
-                    simulated_snake_remained_alive = True
+            while time.perf_counter() < deadline:
+                if iter_cap > 0 and total_iters >= iter_cap:
+                    break
+                sim_obstacles = set(determinizations[total_iters % len(determinizations)])
+                node = root
+                sx, sy = own_head_coordinate.x, own_head_coordinate.y
+                depth = 0
 
-                    for _ in range(self.rollout_horizon_steps):
-                        simulated_obstacle_coordinates.add(
-                            (simulated_head_coordinate.x, simulated_head_coordinate.y)
-                        )
-                        valid_rollout_next_coordinates = [
-                            next_coordinate
-                            for next_coordinate, _ in collect_in_bounds_neighbor_moves(
-                                simulated_head_coordinate,
-                                board_width,
-                                board_height,
+                # Selection & Expansion
+                while depth < self.rollout_horizon_steps:
+                    sim_obstacles.add((sx, sy))
+                    legal = [
+                        (d, sx + d.delta_x, sy + d.delta_y)
+                        for d in CardinalDirection
+                        if 0 <= sx + d.delta_x < board_width
+                        and 0 <= sy + d.delta_y < board_height
+                        and (sx + d.delta_x, sy + d.delta_y) not in sim_obstacles
+                    ]
+                    if not legal:
+                        break
+                    for d, _, _ in legal:
+                        if d in node.children:
+                            node.children[d].avails += 1
+                    unexpanded = [item for item in legal if item[0] not in node.children]
+                    if unexpanded:
+                        d, sx, sy = random.choice(unexpanded)
+                        child = _ISMCTSNode(move=d, parent=node)
+                        node.children[d] = child
+                        node = child
+                        depth += 1
+                        break
+                    best_item = max(
+                        legal,
+                        key=lambda item: (
+                            node.children[item[0]].reward / max(1, node.children[item[0]].visits)
+                            + self.exploration_constant
+                            * math.sqrt(
+                                math.log(max(1, node.children[item[0]].avails))
+                                / max(1, node.children[item[0]].visits)
                             )
-                            if (next_coordinate.x, next_coordinate.y)
-                            not in simulated_obstacle_coordinates
-                        ]
-                        if not valid_rollout_next_coordinates:
-                            simulated_snake_remained_alive = False
-                            break
-                        simulated_head_coordinate = random.choice(valid_rollout_next_coordinates)
+                        ),
+                    )
+                    d, sx, sy = best_item
+                    node = node.children[d]
+                    depth += 1
 
-                    if simulated_snake_remained_alive:
-                        survived_simulation_count += 1
+                # Rollout
+                alive = True
+                for _ in range(self.rollout_horizon_steps - depth):
+                    sim_obstacles.add((sx, sy))
+                    nxt = [
+                        (sx + d.delta_x, sy + d.delta_y)
+                        for d in CardinalDirection
+                        if 0 <= sx + d.delta_x < board_width
+                        and 0 <= sy + d.delta_y < board_height
+                        and (sx + d.delta_x, sy + d.delta_y) not in sim_obstacles
+                    ]
+                    if not nxt:
+                        alive = False
+                        break
+                    sx, sy = random.choice(nxt)
 
-                rollout_survival_rate = (
-                    survived_simulation_count / completed_rollout_simulations
-                    if completed_rollout_simulations > 0
-                    else 0.0
-                )
-                combined_refined_score = base_heuristic_score + (rollout_survival_rate * 200.0)
-                rollout_refined_scores.append((combined_refined_score, candidate_direction))
+                reward = 1.0 if alive else 0.0
+                cursor: Optional[_ISMCTSNode] = node
+                while cursor is not None:
+                    cursor.visits += 1
+                    cursor.reward += reward
+                    cursor = cursor.parent
 
-            rollout_refined_scores.sort(key=lambda scored_entry: scored_entry[0], reverse=True)
-            selected_best_direction = rollout_refined_scores[0][1]
+                total_iters += 1
+                if depth > max_depth:
+                    max_depth = depth
+
+            if root.children:
+                refined = [
+                    (
+                        base_score
+                        + (
+                            (root.children[d].reward / max(1, root.children[d].visits)) * 200.0
+                            if d in root.children
+                            else 0.0
+                        ),
+                        d,
+                    )
+                    for base_score, d in scored_candidate_moves
+                ]
+                refined.sort(key=lambda entry: entry[0], reverse=True)
+                selected_best_direction = refined[0][1]
+
+        metrics = self._game_metrics.get(blackout_game_state.game.id)
+        if metrics is not None:
+            metrics["det_ms"].append(det_ms)
+            metrics["iters"].append(float(total_iters))
+            metrics["depth"].append(float(max_depth))
+            metrics["move_ms"].append((time.perf_counter() - move_selection_started_timestamp) * 1000.0)
 
         return BlackoutMoveDecision(move=selected_best_direction)
 
@@ -503,7 +738,7 @@ class BlackoutMonteCarloTreeSearchAgent:
 def create_blackout_mcts_flask_application(
     blackout_mcts_agent: BlackoutMonteCarloTreeSearchAgent,
 ) -> Flask:
-    flask_application = Flask("Battlesnake Blackout MCTS")
+    flask_application = Flask("Battlesnake Blackout ISMCTS")
 
     @flask_application.get("/")
     def on_info_request():
@@ -542,5 +777,8 @@ if __name__ == "__main__":
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
     blackout_mcts_agent = BlackoutMonteCarloTreeSearchAgent()
     blackout_flask_application = create_blackout_mcts_flask_application(blackout_mcts_agent)
-    print(f"Running Battlesnake Blackout MCTS at http://0.0.0.0:{server_port}")
+    print(
+        f"Running Battlesnake Blackout ISMCTS (K={blackout_mcts_agent.num_determinizations}) "
+        f"at http://0.0.0.0:{server_port} (csv={blackout_mcts_agent.csv_log_path})"
+    )
     blackout_flask_application.run(host="0.0.0.0", port=server_port, debug=False)

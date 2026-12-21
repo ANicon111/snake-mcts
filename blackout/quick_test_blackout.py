@@ -11,16 +11,50 @@ import requests
 
 PRIMARY_SNAKE_PORT = 8080
 OPPONENT_SNAKE_PORT = 8081
+PRIMARY_ENVIRONMENT_VARIABLE_NAME = "PRIMARY_TYPE"
 OPPONENT_ENVIRONMENT_VARIABLE_NAME = "OPPONENT_TYPE"
-VALID_OPPONENT_CHOICES = ("random", "mcts")
+
+SNAKE_TYPE_TO_SCRIPT: Dict[str, str] = {
+    "random": "snake_random.py",
+    "mcts": "snake_blackout_mcts.py",
+    "ismcts": "snake_blackout_ismcts.py",
+    "uncertainty_uct": "snake_blackout_uncertainty_uct.py",
+    "uncertainty": "snake_blackout_uncertainty_uct.py",
+    "food_decay": "snake_blackout_food_decay.py",
+    "combined": "snake_blackout_combined.py",
+}
+
+DEFAULT_RANDOM_OPPONENT_POOL = (
+    "random",
+    "mcts",
+    "ismcts",
+    "uncertainty_uct",
+    "food_decay",
+    "combined",
+)
+VALID_OPPONENT_CHOICES = tuple(SNAKE_TYPE_TO_SCRIPT.keys())
 SERVER_STARTUP_TIMEOUT_SECONDS = 10.0
 
 
+def determine_primary_snake_type() -> str:
+    configured_primary_value = (
+        os.environ.get(PRIMARY_ENVIRONMENT_VARIABLE_NAME, "mcts").strip().lower()
+    )
+    if configured_primary_value in SNAKE_TYPE_TO_SCRIPT:
+        return configured_primary_value
+    raise ValueError(
+        f"Invalid {PRIMARY_ENVIRONMENT_VARIABLE_NAME}='{configured_primary_value}'. "
+        f"Expected one of: {', '.join(VALID_OPPONENT_CHOICES)}."
+    )
+
+
 def determine_opponent_snake_type() -> str:
-    configured_opponent_value = os.environ.get(OPPONENT_ENVIRONMENT_VARIABLE_NAME, "").strip().lower()
+    configured_opponent_value = (
+        os.environ.get(OPPONENT_ENVIRONMENT_VARIABLE_NAME, "").strip().lower()
+    )
     if not configured_opponent_value:
-        return random.choice(VALID_OPPONENT_CHOICES)
-    if configured_opponent_value in VALID_OPPONENT_CHOICES:
+        return random.choice(DEFAULT_RANDOM_OPPONENT_POOL)
+    if configured_opponent_value in SNAKE_TYPE_TO_SCRIPT:
         return configured_opponent_value
     raise ValueError(
         f"Invalid {OPPONENT_ENVIRONMENT_VARIABLE_NAME}='{configured_opponent_value}'. "
@@ -29,9 +63,20 @@ def determine_opponent_snake_type() -> str:
 
 
 def build_opponent_script_filename(opponent_snake_type: str) -> str:
-    if opponent_snake_type == "mcts":
-        return "snake_blackout_mcts.py"
-    return "snake_random.py"
+    return SNAKE_TYPE_TO_SCRIPT[opponent_snake_type]
+
+
+def resolve_snake_script_path(blackout_directory: Path, snake_type: str) -> Path:
+    filename = build_opponent_script_filename(snake_type)
+    local_candidate = blackout_directory / filename
+    if local_candidate.exists():
+        return local_candidate
+    parent_candidate = blackout_directory.parent / filename
+    if parent_candidate.exists():
+        return parent_candidate
+    raise FileNotFoundError(
+        f"Could not find '{filename}' in '{blackout_directory}' or '{blackout_directory.parent}'."
+    )
 
 
 def start_snake_subprocess(script_path: Path, listen_port: int) -> subprocess.Popen:
@@ -93,14 +138,20 @@ def run_quick_blackout_test() -> None:
     script_directory = Path(__file__).parent.resolve()
     os.chdir(script_directory)
 
+    selected_primary_type = determine_primary_snake_type()
     selected_opponent_type = determine_opponent_snake_type()
-    primary_snake_script_path = script_directory / "snake_blackout_mcts.py"
-    opponent_snake_script_path = script_directory / build_opponent_script_filename(
-        selected_opponent_type
+    primary_snake_script_path = resolve_snake_script_path(
+        script_directory, selected_primary_type
+    )
+    opponent_snake_script_path = resolve_snake_script_path(
+        script_directory, selected_opponent_type
     )
     blackout_runner_script_path = script_directory / "run_blackout_hisss.py"
 
-    print(f"Starting snake_blackout_mcts.py on port {PRIMARY_SNAKE_PORT}")
+    print(
+        f"Starting {primary_snake_script_path.name} ({selected_primary_type}) "
+        f"on port {PRIMARY_SNAKE_PORT}"
+    )
     print(
         f"Starting {opponent_snake_script_path.name} ({selected_opponent_type}) "
         f"on port {OPPONENT_SNAKE_PORT}"
