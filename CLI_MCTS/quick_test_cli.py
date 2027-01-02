@@ -23,6 +23,7 @@ SNAKE_TYPE_TO_SCRIPT: Dict[str, str] = {
     "epsilon_greedy": "snake_cli_epsilon_greedy_rollout.py",
     "greedy_rollout": "snake_cli_epsilon_greedy_rollout.py",
     "combined": "snake_cli_combined.py",
+    "combined_mcts": "snake_cli_combined.py",
 }
 
 DEFAULT_RANDOM_OPPONENT_POOL = (

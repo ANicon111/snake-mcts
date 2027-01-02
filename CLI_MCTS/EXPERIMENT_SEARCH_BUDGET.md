@@ -69,6 +69,13 @@ PORT=8081 python3 cli_mcts/snake_cli_mcts.py
 python3 cli_mcts/run_battlesnake_cli.py
 ```
 
+### Automated 20-Game Sweep (with Halfway Port Swaps)
+
+```bash
+# Runs 20 games per N setting (10 on port 8080, 10 on port 8081) vs. Baseline CLI MCTS
+python3 cli_mcts/run_cli_experiments.py --experiment search_budget --opponent mcts --games 20
+```
+
 ---
 
 ## CSV Log Output

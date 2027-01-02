@@ -1,7 +1,0 @@
-rank,key,label,games,wins,losses,draws,win_pct,score_pct,elo,win_pct_vs_baseline,win_pct_vs_random,mean_turns,mean_final_length,mean_avg_latency_ms
-1,ucb1_tree,"UCB1 Tree Optimal (C=1.414, 0.25s)",400,264,129,7,66.0,66.88,1574.3,81.25,95.0,164.16,16.61,228.37
-2,combined,Combined MCTS (UCB1 C=1.414 + eps=0.2 + 0.25s),400,260,136,4,65.0,65.5,1546.0,66.25,97.5,175.53,17.28,230.07
-3,epsilon_greedy,"Epsilon-Greedy Optimal (eps=0.2, 0.040s)",400,244,152,4,61.0,61.5,1745.7,65.0,98.75,169.26,15.3,103.57
-4,search_budget,"Search Budget Optimal (N=10, uncapped)",400,241,154,5,60.25,60.88,1745.0,67.5,100.0,174.76,15.55,2.55
-5,baseline,Baseline MCTS (1-ply uniform),400,167,229,4,41.75,42.25,1425.1,,92.5,201.92,13.03,103.76
-6,random,Random Baseline,400,11,387,2,2.75,3.0,963.8,6.25,,86.09,5.97,1.86

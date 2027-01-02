@@ -1,0 +1,6 @@
+experiment,configuration,opponent,games,wins,losses,draws,win_rate_pct,mean_turns,mean_final_length,mean_avg_latency_ms,elimination_counts
+epsilon_greedy,eps=1.0 (0.040s uniform),mcts,20,7,13,0,35.0,258.65,19.85,96.505,"alive:7, eliminated:7, head-collision:2, snake-collision:2, snake-self-collision:2"
+epsilon_greedy,"eps=0.2 (default, 0.040s)",mcts,20,6,14,0,30.0,183.3,15.95,99.109,"alive:6, eliminated:8, head-collision:6"
+epsilon_greedy,eps=0.05 (0.040s),mcts,20,12,8,0,60.0,230.6,21.0,97.641,"alive:12, eliminated:4, head-collision:2, snake-collision:1, snake-self-collision:1"
+epsilon_greedy,eps=0.2 (0.020s),mcts,20,12,8,0,60.0,250.85,22.1,50.902,"alive:12, eliminated:5, head-collision:2, snake-collision:1"
+epsilon_greedy,eps=0.2 (fixed N=100),mcts,20,13,7,0,65.0,238.6,21.8,179.025,"alive:13, eliminated:4, head-collision:2, snake-self-collision:1"

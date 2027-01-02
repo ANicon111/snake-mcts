@@ -1,23 +1,40 @@
 """
-Search Budget Scaling for Battlesnake CLI MCTS.
+Search Budget Scaling for Battlesnake CLI (Corrected Monte Carlo Simulator).
 
-Parameters (env vars or defaults below):
-    ROLLOUT_ITERATIONS_BUDGET=100            # Total iterations N in {10, 50, 100, 500, 1000}; 0 = wall-clock
-    ROLLOUT_HORIZON_STEPS=10                 # Playout depth H
-    TOTAL_MOVE_TIME_BUDGET_SECONDS=0.25      # Wall-clock move budget (< 0.50s)
-    ROLLOUT_BUDGET_PER_CANDIDATE_SECONDS=0.040 # Fallback wall-clock budget when N=0
-    ENFORCE_TIME_BUDGET=0                    # 1 = stop rollouts early if TOTAL_MOVE_TIME_BUDGET_SECONDS is reached
-    LOG_TO_CSV=1                             # 1 = write timestamped CSV log on /end
-    LOG_DIR=logs                             # Output folder for CSV logs
+This is Monte Carlo action evaluation, not a conventional UCT MCTS tree.
+
+Key fixes (from corrected_battlesnake_monte_carlo):
+- Flood fill starts on a traversable candidate cell (no self-blocking).
+- Snake bodies are simulated head-first with correct tail movement and growth.
+- Health, food, hazards, simultaneous movement, body collisions and head-to-head
+  collisions are modeled in rollouts.
+- Opponents move during rollouts using a lightweight stochastic policy.
+- Every legal root action is evaluated (up to four on a standard board).
+- Fixed iteration budgets are allocated round-robin across root actions.
+- Time-limited rollouts do not penalize candidates that received no simulations.
+- Rollout reward combines survival, territory, health and relative length.
+- CSV logging retains the original game-level metrics and adds diagnostics.
+
+Environment variables:
+    ROLLOUT_ITERATIONS_BUDGET=100
+    ROLLOUT_HORIZON_STEPS=10
+    TOTAL_MOVE_TIME_BUDGET_SECONDS=0.25
+    ROLLOUT_BUDGET_PER_CANDIDATE_SECONDS=0.040
+    ENFORCE_TIME_BUDGET=0
+    MAX_CANDIDATE_BRANCHES=4
+    LOG_TO_CSV=1
+    LOG_DIR=logs
 """
 
 import csv
 import logging
+import math
 import os
 import random
 import sys
 import time
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -26,20 +43,31 @@ from typing import Dict, List, Optional, Set, Tuple
 from flask import Flask, request
 from pydantic import BaseModel
 
-# CHANGE [SEARCH_BUDGET]: Tunable iteration budget & CSV log settings
-DEFAULT_ROLLOUT_ITERATIONS_BUDGET = int(os.environ.get("ROLLOUT_ITERATIONS_BUDGET", "100"))
-DEFAULT_ROLLOUT_HORIZON_STEPS = int(os.environ.get("ROLLOUT_HORIZON_STEPS", "10"))
+
+DEFAULT_ROLLOUT_ITERATIONS_BUDGET = int(
+    os.environ.get("ROLLOUT_ITERATIONS_BUDGET", "100")
+)
+DEFAULT_ROLLOUT_HORIZON_STEPS = int(
+    os.environ.get("ROLLOUT_HORIZON_STEPS", "10")
+)
 DEFAULT_TOTAL_MOVE_TIME_BUDGET_SECONDS = float(
     os.environ.get("TOTAL_MOVE_TIME_BUDGET_SECONDS", "0.25")
 )
 DEFAULT_ROLLOUT_BUDGET_PER_CANDIDATE_SECONDS = float(
     os.environ.get("ROLLOUT_BUDGET_PER_CANDIDATE_SECONDS", "0.040")
 )
-DEFAULT_ENFORCE_TIME_BUDGET = os.environ.get("ENFORCE_TIME_BUDGET", "0").strip() == "1"
+DEFAULT_ENFORCE_TIME_BUDGET = (
+    os.environ.get("ENFORCE_TIME_BUDGET", "0").strip() == "1"
+)
+DEFAULT_MAX_CANDIDATE_BRANCHES = int(
+    os.environ.get("MAX_CANDIDATE_BRANCHES", "4")
+)
 DEFAULT_LOG_TO_CSV = os.environ.get("LOG_TO_CSV", "1").strip() == "1"
 DEFAULT_LOG_DIR = Path(
     os.environ.get("LOG_DIR", str(Path(__file__).parent.parent.resolve() / "logs"))
 )
+
+Coord = Tuple[int, int]
 
 
 class CliBoardCoordinate(BaseModel):
@@ -123,14 +151,14 @@ class CardinalDirection(str, Enum):
     LEFT = "left"
 
     @property
-    def coordinate_delta(self) -> Tuple[int, int]:
+    def coordinate_delta(self) -> Coord:
         if self is CardinalDirection.DOWN:
-            return 0, -1
+            return (0, -1)
         if self is CardinalDirection.UP:
-            return 0, 1
+            return (0, 1)
         if self is CardinalDirection.LEFT:
-            return -1, 0
-        return 1, 0
+            return (-1, 0)
+        return (1, 0)
 
     @property
     def delta_x(self) -> int:
@@ -145,108 +173,56 @@ class CliMoveDecision(BaseModel):
     move: CardinalDirection
 
 
-def calculate_manhattan_distance(
-    first_coordinate: CliBoardCoordinate,
-    second_coordinate: CliBoardCoordinate,
-) -> int:
-    return abs(first_coordinate.x - second_coordinate.x) + abs(
-        first_coordinate.y - second_coordinate.y
-    )
+@dataclass
+class SimSnake:
+    snake_id: str
+    body: List[Coord]  # head first, tail last
+    health: int
+    alive: bool = True
+
+    @property
+    def head(self) -> Coord:
+        return self.body[0]
+
+    @property
+    def length(self) -> int:
+        return len(self.body)
 
 
-def collect_in_bounds_neighbor_moves(
-    origin_coordinate: CliBoardCoordinate,
-    board_width: int,
-    board_height: int,
-) -> List[Tuple[CliBoardCoordinate, CardinalDirection]]:
-    in_bounds_neighbor_moves: List[Tuple[CliBoardCoordinate, CardinalDirection]] = []
-    for candidate_direction in CardinalDirection:
-        neighbor_x = origin_coordinate.x + candidate_direction.delta_x
-        neighbor_y = origin_coordinate.y + candidate_direction.delta_y
-        if 0 <= neighbor_x < board_width and 0 <= neighbor_y < board_height:
-            in_bounds_neighbor_moves.append(
-                (CliBoardCoordinate(x=neighbor_x, y=neighbor_y), candidate_direction)
-            )
-    return in_bounds_neighbor_moves
+@dataclass
+class RolloutResult:
+    reward: float
+    survived_horizon: bool
+    final_length: int
+    final_health: int
 
 
-def extract_occupied_obstacle_coordinates_full_observability(
-    cli_game_state: CliGameState,
-) -> Set[Tuple[int, int]]:
-    occupied_obstacle_coordinates: Set[Tuple[int, int]] = set()
-    for snake_state in cli_game_state.board.snakes:
-        body_segments = snake_state.body
-        if not body_segments:
-            continue
-        for segment_coordinate in body_segments[:-1]:
-            occupied_obstacle_coordinates.add((segment_coordinate.x, segment_coordinate.y))
-        snake_just_ate_or_is_short = snake_state.health == 100 or len(body_segments) <= 2
-        if snake_just_ate_or_is_short:
-            tail_coordinate = body_segments[-1]
-            occupied_obstacle_coordinates.add((tail_coordinate.x, tail_coordinate.y))
-    return occupied_obstacle_coordinates
+def to_coord(coordinate: CliBoardCoordinate) -> Coord:
+    return (coordinate.x, coordinate.y)
 
 
-def identify_lethal_opponent_head_danger_coordinates(
-    cli_game_state: CliGameState,
-) -> Set[Tuple[int, int]]:
-    lethal_head_danger_coordinates: Set[Tuple[int, int]] = set()
-    own_snake_length = cli_game_state.you.length
-    own_snake_identifier = cli_game_state.you.id
-    board_width = cli_game_state.board.width
-    board_height = cli_game_state.board.height
-
-    for snake_state in cli_game_state.board.snakes:
-        if snake_state.id == own_snake_identifier:
-            continue
-        if snake_state.length >= own_snake_length:
-            for neighbor_coordinate, _ in collect_in_bounds_neighbor_moves(
-                snake_state.head,
-                board_width,
-                board_height,
-            ):
-                lethal_head_danger_coordinates.add(
-                    (neighbor_coordinate.x, neighbor_coordinate.y)
-                )
-    return lethal_head_danger_coordinates
+def in_bounds(coord: Coord, width: int, height: int) -> bool:
+    return 0 <= coord[0] < width and 0 <= coord[1] < height
 
 
-def count_reachable_cells_via_flood_fill(
-    starting_coordinate: CliBoardCoordinate,
-    obstacle_coordinates: Set[Tuple[int, int]],
-    board_width: int,
-    board_height: int,
-    maximum_cells_to_explore: int = 250,
-) -> int:
-    starting_coordinate_tuple = (starting_coordinate.x, starting_coordinate.y)
-    if starting_coordinate_tuple in obstacle_coordinates:
-        return 0
-
-    visited_coordinates: Set[Tuple[int, int]] = {starting_coordinate_tuple}
-    breadth_first_queue: deque[CliBoardCoordinate] = deque([starting_coordinate])
-    reachable_cell_count = 0
-
-    while breadth_first_queue and reachable_cell_count < maximum_cells_to_explore:
-        current_coordinate = breadth_first_queue.popleft()
-        reachable_cell_count += 1
-
-        for neighbor_coordinate, _ in collect_in_bounds_neighbor_moves(
-            current_coordinate,
-            board_width,
-            board_height,
-        ):
-            neighbor_coordinate_tuple = (neighbor_coordinate.x, neighbor_coordinate.y)
-            if (
-                neighbor_coordinate_tuple not in visited_coordinates
-                and neighbor_coordinate_tuple not in obstacle_coordinates
-            ):
-                visited_coordinates.add(neighbor_coordinate_tuple)
-                breadth_first_queue.append(neighbor_coordinate)
-
-    return reachable_cell_count
+def add_direction(coord: Coord, direction: CardinalDirection) -> Coord:
+    dx, dy = direction.coordinate_delta
+    return (coord[0] + dx, coord[1] + dy)
 
 
-# CHANGE [SEARCH_BUDGET]: Append per-game CSV log row
+def neighbors(coord: Coord, width: int, height: int) -> List[Tuple[Coord, CardinalDirection]]:
+    result = []
+    for direction in CardinalDirection:
+        nxt = add_direction(coord, direction)
+        if in_bounds(nxt, width, height):
+            result.append((nxt, direction))
+    return result
+
+
+def manhattan(a: Coord, b: Coord) -> int:
+    return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+
 def append_csv_row(csv_path: Path, headers: List[str], row: List[object]) -> None:
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     write_header = not csv_path.exists()
@@ -257,6 +233,319 @@ def append_csv_row(csv_path: Path, headers: List[str], row: List[object]) -> Non
         writer.writerow(row)
 
 
+def copy_sim_snakes(game_state: CliGameState) -> Dict[str, SimSnake]:
+    result: Dict[str, SimSnake] = {}
+    for snake in game_state.board.snakes:
+        body = [to_coord(segment) for segment in snake.body]
+        if not body:
+            body = [to_coord(snake.head)]
+        result[snake.id] = SimSnake(
+            snake_id=snake.id,
+            body=body,
+            health=snake.health,
+            alive=True,
+        )
+    return result
+
+
+def clone_sim_snakes(snakes: Dict[str, SimSnake]) -> Dict[str, SimSnake]:
+    return {
+        snake_id: SimSnake(
+            snake_id=snake.snake_id,
+            body=list(snake.body),
+            health=snake.health,
+            alive=snake.alive,
+        )
+        for snake_id, snake in snakes.items()
+    }
+
+
+def flood_fill_count(
+    start: Coord,
+    obstacles: Set[Coord],
+    width: int,
+    height: int,
+    maximum_cells: int = 250,
+) -> int:
+    """Count traversable cells. The start must not be in obstacles."""
+    if not in_bounds(start, width, height) or start in obstacles:
+        return 0
+
+    visited = {start}
+    queue = deque([start])
+    count = 0
+
+    while queue and count < maximum_cells:
+        current = queue.popleft()
+        count += 1
+        for nxt, _ in neighbors(current, width, height):
+            if nxt not in obstacles and nxt not in visited:
+                visited.add(nxt)
+                queue.append(nxt)
+
+    return count
+
+
+def current_obstacles_for_candidate(
+    snakes: Dict[str, SimSnake],
+    own_id: str,
+    candidate: Coord,
+    food: Set[Coord],
+) -> Set[Coord]:
+    obstacles: Set[Coord] = set()
+
+    for snake_id, snake in snakes.items():
+        if not snake.alive or not snake.body:
+            continue
+
+        if snake_id == own_id:
+            grows = candidate in food
+        else:
+            grows = any(manhattan(snake.head, f) == 1 for f in food)
+
+        segments = snake.body if grows else snake.body[:-1]
+        obstacles.update(segments)
+
+    obstacles.discard(candidate)
+    return obstacles
+
+
+def candidate_is_immediately_legal(
+    candidate: Coord,
+    own_id: str,
+    snakes: Dict[str, SimSnake],
+    food: Set[Coord],
+    width: int,
+    height: int,
+) -> bool:
+    if not in_bounds(candidate, width, height):
+        return False
+
+    for snake_id, snake in snakes.items():
+        if not snake.alive or not snake.body:
+            continue
+        body_to_check = snake.body
+        if snake_id == own_id and candidate not in food:
+            body_to_check = snake.body[:-1]
+        if candidate in body_to_check:
+            return False
+
+    return True
+
+
+def head_danger(candidate: Coord, own_length: int, snakes: Dict[str, SimSnake], own_id: str) -> bool:
+    for snake_id, snake in snakes.items():
+        if snake_id == own_id or not snake.alive:
+            continue
+        if snake.length >= own_length and manhattan(candidate, snake.head) == 1:
+            return True
+    return False
+
+
+def choose_rollout_move(
+    snake: SimSnake,
+    snakes: Dict[str, SimSnake],
+    food: Set[Coord],
+    width: int,
+    height: int,
+    rng: random.Random,
+    own_id: str,
+) -> Optional[Coord]:
+    options: List[Tuple[Coord, float]] = []
+
+    for nxt, _ in neighbors(snake.head, width, height):
+        grows = nxt in food
+        blocked = False
+
+        for other_id, other in snakes.items():
+            if not other.alive or not other.body:
+                continue
+            body = other.body
+            if other_id == snake.snake_id and not grows:
+                body = body[:-1]
+            if nxt in body:
+                blocked = True
+                break
+
+        if blocked:
+            continue
+
+        score = rng.uniform(-0.15, 0.15)
+        if food:
+            nearest_food = min(manhattan(nxt, f) for f in food)
+            if snake.health < 55:
+                score += 2.8 / (1.0 + nearest_food)
+            else:
+                score += 0.35 / (1.0 + nearest_food)
+
+        local_open = 0
+        for adjacent, _ in neighbors(nxt, width, height):
+            if adjacent == snake.head:
+                continue
+            if all(
+                (not other.alive)
+                or adjacent not in other.body[:-1]
+                for other in snakes.values()
+            ):
+                local_open += 1
+        score += 0.12 * local_open
+        options.append((nxt, score))
+
+    if not options:
+        return None
+
+    max_score = max(score for _, score in options)
+    weights = [math.exp((score - max_score) * 1.4) for _, score in options]
+    return rng.choices([coord for coord, _ in options], weights=weights, k=1)[0]
+
+
+def simulate_one_turn(
+    snakes: Dict[str, SimSnake],
+    chosen_moves: Dict[str, Optional[Coord]],
+    food: Set[Coord],
+    hazards: Set[Coord],
+    width: int,
+    height: int,
+    hazard_damage: int,
+) -> Set[Coord]:
+    proposed: Dict[str, List[Coord]] = {}
+    ate: Dict[str, bool] = {}
+    next_health: Dict[str, int] = {}
+    heads: Dict[str, Coord] = {}
+
+    for snake_id, snake in snakes.items():
+        if not snake.alive:
+            continue
+
+        new_head = chosen_moves.get(snake_id)
+        if new_head is None or not in_bounds(new_head, width, height):
+            snake.alive = False
+            continue
+
+        did_eat = new_head in food
+        ate[snake_id] = did_eat
+        heads[snake_id] = new_head
+
+        new_body = [new_head] + list(snake.body)
+        if not did_eat:
+            new_body.pop()
+        proposed[snake_id] = new_body
+
+        health = 100 if did_eat else snake.health - 1
+        if new_head in hazards:
+            health -= hazard_damage
+        next_health[snake_id] = health
+
+    dead: Set[str] = set()
+    for snake_id, new_head in heads.items():
+        for other_id, body in proposed.items():
+            if new_head in body[1:]:
+                dead.add(snake_id)
+                break
+
+    by_head: Dict[Coord, List[str]] = {}
+    for snake_id, head in heads.items():
+        by_head.setdefault(head, []).append(snake_id)
+
+    for same_head_ids in by_head.values():
+        if len(same_head_ids) <= 1:
+            continue
+        lengths = {snake_id: len(proposed[snake_id]) for snake_id in same_head_ids}
+        maximum_length = max(lengths.values())
+        leaders = [sid for sid, length in lengths.items() if length == maximum_length]
+        if len(leaders) != 1:
+            dead.update(same_head_ids)
+        else:
+            dead.update(sid for sid in same_head_ids if sid != leaders[0])
+
+    consumed_food: Set[Coord] = set()
+    for snake_id, snake in snakes.items():
+        if not snake.alive:
+            continue
+        if snake_id in dead or next_health.get(snake_id, 0) <= 0:
+            snake.alive = False
+            continue
+        snake.body = proposed[snake_id]
+        snake.health = next_health[snake_id]
+        if ate.get(snake_id, False):
+            consumed_food.add(heads[snake_id])
+
+    return consumed_food
+
+
+def rollout_policy_moves(
+    snakes: Dict[str, SimSnake],
+    food: Set[Coord],
+    width: int,
+    height: int,
+    rng: random.Random,
+    own_id: str,
+    forced_own_move: Optional[Coord] = None,
+) -> Dict[str, Optional[Coord]]:
+    moves: Dict[str, Optional[Coord]] = {}
+    for snake_id, snake in snakes.items():
+        if not snake.alive:
+            continue
+        if snake_id == own_id and forced_own_move is not None:
+            moves[snake_id] = forced_own_move
+        else:
+            moves[snake_id] = choose_rollout_move(
+                snake, snakes, food, width, height, rng, own_id
+            )
+    return moves
+
+
+def rollout_reward(
+    snakes: Dict[str, SimSnake],
+    own_id: str,
+    width: int,
+    height: int,
+    food: Set[Coord],
+) -> RolloutResult:
+    own = snakes[own_id]
+    alive_opponents = [s for sid, s in snakes.items() if sid != own_id and s.alive]
+
+    if not own.alive:
+        return RolloutResult(0.0, False, own.length, max(0, own.health))
+
+    obstacles: Set[Coord] = set()
+    for snake in snakes.values():
+        if not snake.alive:
+            continue
+        obstacles.update(snake.body[:-1])
+    obstacles.discard(own.head)
+
+    area = flood_fill_count(own.head, obstacles, width, height, 250)
+    area_score = min(1.0, area / max(1.0, own.length * 3.0))
+    health_score = max(0.0, min(1.0, own.health / 100.0))
+
+    if alive_opponents:
+        longest_opponent = max(s.length for s in alive_opponents)
+        length_score = max(0.0, min(1.0, 0.5 + (own.length - longest_opponent) / 20.0))
+    else:
+        length_score = 1.0
+
+    nearest_food = min((manhattan(own.head, f) for f in food), default=width + height)
+    food_score = max(0.0, 1.0 - nearest_food / max(1.0, width + height))
+
+    reward = (
+        0.58
+        + 0.20 * area_score
+        + 0.10 * health_score
+        + 0.08 * length_score
+        + 0.04 * food_score
+    )
+    if not alive_opponents:
+        reward = min(1.0, reward + 0.12)
+
+    return RolloutResult(
+        reward=max(0.0, min(1.0, reward)),
+        survived_horizon=True,
+        final_length=own.length,
+        final_health=own.health,
+    )
+
+
 class CliMonteCarloTreeSearchAgent:
     def __init__(
         self,
@@ -264,29 +553,28 @@ class CliMonteCarloTreeSearchAgent:
         minimum_time_remaining_for_rollouts_seconds: float = 0.05,
         rollout_budget_per_candidate_seconds: float = DEFAULT_ROLLOUT_BUDGET_PER_CANDIDATE_SECONDS,
         rollout_horizon_steps: int = DEFAULT_ROLLOUT_HORIZON_STEPS,
-        maximum_candidate_branches_for_rollout: int = 3,
+        maximum_candidate_branches_for_rollout: int = DEFAULT_MAX_CANDIDATE_BRANCHES,
         rollout_iterations_budget: int = DEFAULT_ROLLOUT_ITERATIONS_BUDGET,
         enforce_time_budget: bool = DEFAULT_ENFORCE_TIME_BUDGET,
         log_to_csv: bool = DEFAULT_LOG_TO_CSV,
         log_dir: Path = DEFAULT_LOG_DIR,
     ):
         self.total_move_time_budget_seconds = total_move_time_budget_seconds
-        self.minimum_time_remaining_for_rollouts_seconds = (
-            minimum_time_remaining_for_rollouts_seconds
-        )
+        self.minimum_time_remaining_for_rollouts_seconds = minimum_time_remaining_for_rollouts_seconds
         self.rollout_budget_per_candidate_seconds = rollout_budget_per_candidate_seconds
-        self.rollout_horizon_steps = rollout_horizon_steps
-        self.maximum_candidate_branches_for_rollout = maximum_candidate_branches_for_rollout
-        # CHANGE [SEARCH_BUDGET]: Iteration cap & per-session timestamped CSV log path
-        self.rollout_iterations_budget = rollout_iterations_budget
+        self.rollout_horizon_steps = max(1, rollout_horizon_steps)
+        self.maximum_candidate_branches_for_rollout = max(1, maximum_candidate_branches_for_rollout)
+        self.rollout_iterations_budget = max(0, rollout_iterations_budget)
         self.enforce_time_budget = enforce_time_budget
         self.log_to_csv = log_to_csv
         session_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.csv_log_path = log_dir / f"cli_search_budget_n{self.rollout_iterations_budget}_{session_ts}.csv"
+        self.csv_log_path = log_dir / (
+            f"cli_search_budget_n{self.rollout_iterations_budget}_{session_ts}.csv"
+        )
         self._game_metrics: Dict[str, Dict[str, List[float]]] = {}
 
     def get_agent_info_payload(self, include_name: bool = False) -> Dict[str, str]:
-        agent_info_payload: Dict[str, str] = {
+        payload = {
             "apiversion": "1",
             "author": "BattlesnakeResearch",
             "color": "#38BDF8",
@@ -294,281 +582,273 @@ class CliMonteCarloTreeSearchAgent:
             "tail": "default",
         }
         if include_name:
-            agent_info_payload["name"] = (
-                f"CLI Search Budget (N={self.rollout_iterations_budget})"
-            )
-        return agent_info_payload
+            payload["name"] = f"CLI Search Budget (N={self.rollout_iterations_budget})"
+        return payload
 
-    def handle_game_start(self, cli_game_state: CliGameState) -> None:
-        self._game_metrics[cli_game_state.game.id] = {"rollouts": [], "move_ms": []}
-
-    def handle_game_end(self, cli_game_state: CliGameState) -> None:
-        game_id = cli_game_state.game.id
-        metrics = self._game_metrics.pop(game_id, None)
-        if self.log_to_csv and metrics and metrics["move_ms"]:
-            turns = len(metrics["move_ms"])
-            survived = any(
-                s.id == cli_game_state.you.id for s in cli_game_state.board.snakes
-            )
-            timeouts = sum(1 for ms in metrics["move_ms"] if ms > 500.0)
-            append_csv_row(
-                self.csv_log_path,
-                [
-                    "timestamp",
-                    "game_id",
-                    "turns",
-                    "final_length",
-                    "final_health",
-                    "status",
-                    "rollout_iterations_budget",
-                    "horizon_steps",
-                    "time_budget_s",
-                    "enforce_time_budget",
-                    "avg_completed_rollouts_per_turn",
-                    "avg_move_ms",
-                    "max_move_ms",
-                    "timeouts_over_500ms",
-                ],
-                [
-                    datetime.now().isoformat(timespec="seconds"),
-                    game_id,
-                    turns,
-                    cli_game_state.you.length,
-                    cli_game_state.you.health,
-                    "alive" if survived else "eliminated",
-                    self.rollout_iterations_budget,
-                    self.rollout_horizon_steps,
-                    self.total_move_time_budget_seconds,
-                    int(self.enforce_time_budget),
-                    round(sum(metrics["rollouts"]) / turns, 2),
-                    round(sum(metrics["move_ms"]) / turns, 3),
-                    round(max(metrics["move_ms"]), 3),
-                    timeouts,
-                ],
-            )
-            print(f"[Search Budget] Logged game {game_id} -> {self.csv_log_path}")
-
-    def select_move(self, cli_game_state: CliGameState) -> CliMoveDecision:
-        move_selection_started_timestamp = time.perf_counter()
-
-        own_head_coordinate = cli_game_state.you.head
-        board_width = cli_game_state.board.width
-        board_height = cli_game_state.board.height
-        occupied_obstacle_coordinates = extract_occupied_obstacle_coordinates_full_observability(
-            cli_game_state
-        )
-        lethal_head_danger_coordinates = identify_lethal_opponent_head_danger_coordinates(
-            cli_game_state
-        )
-
-        all_in_bounds_moves = collect_in_bounds_neighbor_moves(
-            own_head_coordinate,
-            board_width,
-            board_height,
-        )
-        non_colliding_candidate_moves: List[Tuple[CliBoardCoordinate, CardinalDirection]] = []
-        for candidate_coordinate, candidate_direction in all_in_bounds_moves:
-            candidate_coordinate_tuple = (candidate_coordinate.x, candidate_coordinate.y)
-            if candidate_coordinate_tuple not in occupied_obstacle_coordinates:
-                non_colliding_candidate_moves.append(
-                    (candidate_coordinate, candidate_direction)
-                )
-
-        if not non_colliding_candidate_moves:
-            return CliMoveDecision(move=CardinalDirection.UP)
-
-        scored_candidate_moves: List[Tuple[float, CardinalDirection]] = []
-        own_snake_length = cli_game_state.you.length
-        own_snake_health = cli_game_state.you.health
-        visible_food_coordinates: Set[Tuple[int, int]] = {
-            (food_coordinate.x, food_coordinate.y)
-            for food_coordinate in cli_game_state.board.food
+    def handle_game_start(self, game_state: CliGameState) -> None:
+        self._game_metrics[game_state.game.id] = {
+            "rollouts": [],
+            "move_ms": [],
+            "evaluated_candidates": [],
         }
-        board_center_x = board_width // 2
-        board_center_y = board_height // 2
 
-        for candidate_coordinate, candidate_direction in non_colliding_candidate_moves:
-            candidate_coordinate_tuple = (candidate_coordinate.x, candidate_coordinate.y)
-            heuristic_evaluation_score = 0.0
+    def handle_game_end(self, game_state: CliGameState) -> None:
+        game_id = game_state.game.id
+        metrics = self._game_metrics.pop(game_id, None)
+        if not self.log_to_csv or not metrics or not metrics["move_ms"]:
+            return
 
-            if candidate_coordinate_tuple in lethal_head_danger_coordinates:
-                heuristic_evaluation_score -= 500.0
-            else:
-                heuristic_evaluation_score += 50.0
-
-            simulated_obstacles_after_step = set(occupied_obstacle_coordinates)
-            simulated_obstacles_after_step.add(candidate_coordinate_tuple)
-            reachable_space_cell_count = count_reachable_cells_via_flood_fill(
-                candidate_coordinate,
-                simulated_obstacles_after_step,
-                board_width,
-                board_height,
-                maximum_cells_to_explore=250,
-            )
-
-            if reachable_space_cell_count < own_snake_length:
-                heuristic_evaluation_score -= (
-                    1000.0 + (own_snake_length - reachable_space_cell_count) * 20.0
-                )
-            else:
-                heuristic_evaluation_score += reachable_space_cell_count * 5.0
-
-            if visible_food_coordinates:
-                nearest_food_manhattan_distance = min(
-                    abs(food_x - candidate_coordinate.x) + abs(food_y - candidate_coordinate.y)
-                    for food_x, food_y in visible_food_coordinates
-                )
-                if own_snake_health < 40:
-                    heuristic_evaluation_score += 100.0 - nearest_food_manhattan_distance * 15.0
-                else:
-                    heuristic_evaluation_score += 30.0 - nearest_food_manhattan_distance * 2.0
-
-            distance_from_board_center = abs(candidate_coordinate.x - board_center_x) + abs(
-                candidate_coordinate.y - board_center_y
-            )
-            heuristic_evaluation_score += 10.0 - distance_from_board_center
-
-            scored_candidate_moves.append((heuristic_evaluation_score, candidate_direction))
-
-        scored_candidate_moves.sort(key=lambda scored_entry: scored_entry[0], reverse=True)
-        selected_best_direction = scored_candidate_moves[0][1]
-
-        elapsed_heuristic_seconds = time.perf_counter() - move_selection_started_timestamp
-        remaining_time_budget_seconds = (
-            self.total_move_time_budget_seconds - elapsed_heuristic_seconds
+        turns = len(metrics["move_ms"])
+        survived = any(s.id == game_state.you.id for s in game_state.board.snakes)
+        append_csv_row(
+            self.csv_log_path,
+            [
+                "timestamp", "game_id", "turns", "final_length", "final_health",
+                "status", "rollout_iterations_budget", "horizon_steps",
+                "time_budget_s", "enforce_time_budget",
+                "avg_completed_rollouts_per_turn", "avg_move_ms", "max_move_ms",
+                "avg_evaluated_candidates",
+            ],
+            [
+                datetime.now().isoformat(timespec="seconds"),
+                game_id,
+                turns,
+                game_state.you.length,
+                game_state.you.health,
+                "alive" if survived else "eliminated",
+                self.rollout_iterations_budget,
+                self.rollout_horizon_steps,
+                self.total_move_time_budget_seconds,
+                int(self.enforce_time_budget),
+                round(sum(metrics["rollouts"]) / turns, 2),
+                round(sum(metrics["move_ms"]) / turns, 3),
+                round(max(metrics["move_ms"]), 3),
+                round(sum(metrics["evaluated_candidates"]) / turns, 2),
+            ],
         )
-        total_rollouts_this_turn = 0
+        print(f"[Search Budget] Logged game {game_id} -> {self.csv_log_path}")
 
-        # CHANGE [SEARCH_BUDGET]: Split deterministic rollout budget N across top candidate moves
-        if len(scored_candidate_moves) > 1 and (
-            not self.enforce_time_budget
-            or remaining_time_budget_seconds > self.minimum_time_remaining_for_rollouts_seconds
-        ):
-            top_candidate_branches = scored_candidate_moves[
-                : self.maximum_candidate_branches_for_rollout
-            ]
-            rollout_refined_scores: List[Tuple[float, CardinalDirection]] = []
-            num_branches = len(top_candidate_branches)
-            base_iters = self.rollout_iterations_budget // num_branches if self.rollout_iterations_budget > 0 else 0
-            remainder_iters = self.rollout_iterations_budget % num_branches if self.rollout_iterations_budget > 0 else 0
-            move_deadline = move_selection_started_timestamp + self.total_move_time_budget_seconds
+    def _base_candidate_score(
+        self,
+        candidate: Coord,
+        own_id: str,
+        snakes: Dict[str, SimSnake],
+        food: Set[Coord],
+        hazards: Set[Coord],
+        width: int,
+        height: int,
+        own_health: int,
+        own_length: int,
+    ) -> float:
+        obstacles = current_obstacles_for_candidate(snakes, own_id, candidate, food)
+        area = flood_fill_count(candidate, obstacles, width, height, 250)
 
-            for branch_idx, (base_heuristic_score, candidate_direction) in enumerate(
-                top_candidate_branches
+        score = 0.0
+        if head_danger(candidate, own_length, snakes, own_id):
+            score -= 350.0
+
+        if area < own_length:
+            score -= 700.0 + (own_length - area) * 18.0
+        else:
+            score += min(area, 250) * 2.5
+
+        if candidate in food:
+            score += 90.0 if own_health < 65 else 28.0
+        elif food:
+            nearest_food = min(manhattan(candidate, f) for f in food)
+            score += (65.0 if own_health < 40 else 18.0) / (1.0 + nearest_food)
+
+        if candidate in hazards:
+            score -= 45.0
+
+        center = (width // 2, height // 2)
+        score += 2.0 - 0.35 * manhattan(candidate, center)
+        return score
+
+    def _run_rollout(
+        self,
+        initial_snakes: Dict[str, SimSnake],
+        own_id: str,
+        initial_food: Set[Coord],
+        hazards: Set[Coord],
+        width: int,
+        height: int,
+        hazard_damage: int,
+        first_move: Coord,
+        rng: random.Random,
+    ) -> RolloutResult:
+        snakes = clone_sim_snakes(initial_snakes)
+        food = set(initial_food)
+
+        moves = rollout_policy_moves(
+            snakes, food, width, height, rng, own_id,
+            forced_own_move=first_move,
+        )
+        consumed = simulate_one_turn(
+            snakes, moves, food, hazards, width, height, hazard_damage
+        )
+        food.difference_update(consumed)
+
+        for _ in range(self.rollout_horizon_steps - 1):
+            if not snakes[own_id].alive:
+                break
+            moves = rollout_policy_moves(
+                snakes, food, width, height, rng, own_id
+            )
+            consumed = simulate_one_turn(
+                snakes, moves, food, hazards, width, height, hazard_damage
+            )
+            food.difference_update(consumed)
+
+        return rollout_reward(snakes, own_id, width, height, food)
+
+    def select_move(self, game_state: CliGameState) -> CliMoveDecision:
+        started = time.perf_counter()
+        own_id = game_state.you.id
+        width = game_state.board.width
+        height = game_state.board.height
+        food = {to_coord(f) for f in game_state.board.food}
+        hazards = {to_coord(h) for h in game_state.board.hazards}
+        hazard_damage = game_state.game.ruleset.settings.hazardDamagePerTurn
+        snakes = copy_sim_snakes(game_state)
+        own = snakes[own_id]
+
+        legal: List[Tuple[float, Coord, CardinalDirection]] = []
+        for candidate, direction in neighbors(own.head, width, height):
+            if not candidate_is_immediately_legal(
+                candidate, own_id, snakes, food, width, height
             ):
-                survived_simulation_count = 0
-                completed_rollout_simulations = 0
-                candidate_rollout_started_timestamp = time.perf_counter()
-                branch_iter_target = (
-                    base_iters + (1 if branch_idx < remainder_iters else 0)
-                    if self.rollout_iterations_budget > 0
-                    else 0
+                continue
+            base = self._base_candidate_score(
+                candidate, own_id, snakes, food, hazards,
+                width, height, own.health, own.length,
+            )
+            legal.append((base, candidate, direction))
+
+        if not legal:
+            fallback = neighbors(own.head, width, height)
+            direction = fallback[0][1] if fallback else CardinalDirection.UP
+            return CliMoveDecision(move=direction)
+
+        legal.sort(key=lambda item: item[0], reverse=True)
+        candidates = legal[: self.maximum_candidate_branches_for_rollout]
+        if not candidates:
+            candidates = legal[:]
+
+        scores: Dict[Coord, List[float]] = {
+            candidate: [] for _, candidate, _ in candidates
+        }
+        rollout_count = 0
+        deadline = started + self.total_move_time_budget_seconds
+        rng = random.Random()
+
+        if self.rollout_iterations_budget > 0:
+            for iteration in range(self.rollout_iterations_budget):
+                if self.enforce_time_budget and time.perf_counter() >= deadline:
+                    break
+                index = iteration % len(candidates)
+                _, candidate, _ = candidates[index]
+                result = self._run_rollout(
+                    snakes, own_id, food, hazards, width, height, hazard_damage,
+                    candidate, rng,
                 )
+                scores[candidate].append(result.reward)
+                rollout_count += 1
+        else:
+            per_candidate_spent = [0.0 for _ in candidates]
+            index = 0
+            while time.perf_counter() < deadline:
+                if (
+                    self.enforce_time_budget
+                    and deadline - time.perf_counter()
+                    < self.minimum_time_remaining_for_rollouts_seconds
+                ):
+                    break
 
-                while True:
-                    if self.rollout_iterations_budget > 0:
-                        if completed_rollout_simulations >= branch_iter_target:
-                            break
-                        if self.enforce_time_budget and time.perf_counter() >= move_deadline:
-                            break
-                    elif (
-                        time.perf_counter() - candidate_rollout_started_timestamp
-                        >= self.rollout_budget_per_candidate_seconds
-                    ):
-                        break
+                eligible = [
+                    i for i, spent in enumerate(per_candidate_spent)
+                    if spent < self.rollout_budget_per_candidate_seconds
+                ]
+                if not eligible:
+                    break
+                if index not in eligible:
+                    index = eligible[0]
 
-                    completed_rollout_simulations += 1
-                    simulated_head_coordinate = CliBoardCoordinate(
-                        x=own_head_coordinate.x + candidate_direction.delta_x,
-                        y=own_head_coordinate.y + candidate_direction.delta_y,
-                    )
-                    simulated_obstacle_coordinates = set(occupied_obstacle_coordinates)
-                    simulated_snake_remained_alive = True
-
-                    for _ in range(self.rollout_horizon_steps):
-                        simulated_obstacle_coordinates.add(
-                            (simulated_head_coordinate.x, simulated_head_coordinate.y)
-                        )
-                        valid_rollout_next_coordinates = [
-                            next_coordinate
-                            for next_coordinate, _ in collect_in_bounds_neighbor_moves(
-                                simulated_head_coordinate,
-                                board_width,
-                                board_height,
-                            )
-                            if (next_coordinate.x, next_coordinate.y)
-                            not in simulated_obstacle_coordinates
-                        ]
-                        if not valid_rollout_next_coordinates:
-                            simulated_snake_remained_alive = False
-                            break
-                        simulated_head_coordinate = random.choice(valid_rollout_next_coordinates)
-
-                    if simulated_snake_remained_alive:
-                        survived_simulation_count += 1
-
-                total_rollouts_this_turn += completed_rollout_simulations
-                rollout_survival_rate = (
-                    survived_simulation_count / completed_rollout_simulations
-                    if completed_rollout_simulations > 0
-                    else 0.0
+                _, candidate, _ = candidates[index]
+                rollout_started = time.perf_counter()
+                result = self._run_rollout(
+                    snakes, own_id, food, hazards, width, height, hazard_damage,
+                    candidate, rng,
                 )
-                combined_refined_score = base_heuristic_score + (rollout_survival_rate * 200.0)
-                rollout_refined_scores.append((combined_refined_score, candidate_direction))
+                per_candidate_spent[index] += time.perf_counter() - rollout_started
+                scores[candidate].append(result.reward)
+                rollout_count += 1
+                index = (index + 1) % len(candidates)
 
-            rollout_refined_scores.sort(key=lambda scored_entry: scored_entry[0], reverse=True)
-            selected_best_direction = rollout_refined_scores[0][1]
+        ranked: List[Tuple[float, CardinalDirection]] = []
+        for base, candidate, direction in candidates:
+            samples = scores[candidate]
+            if samples:
+                mean_reward = sum(samples) / len(samples)
+                reliability = len(samples) / (len(samples) + 3.0)
+                rollout_component = 200.0 * mean_reward * reliability
+            else:
+                rollout_component = 0.0
+            ranked.append((base + rollout_component, direction))
 
-        metrics = self._game_metrics.get(cli_game_state.game.id)
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        selected = ranked[0][1]
+
+        metrics = self._game_metrics.get(game_state.game.id)
         if metrics is not None:
-            metrics["rollouts"].append(float(total_rollouts_this_turn))
-            metrics["move_ms"].append((time.perf_counter() - move_selection_started_timestamp) * 1000.0)
+            metrics["rollouts"].append(float(rollout_count))
+            metrics["move_ms"].append((time.perf_counter() - started) * 1000.0)
+            metrics["evaluated_candidates"].append(float(len(candidates)))
 
-        return CliMoveDecision(move=selected_best_direction)
+        return CliMoveDecision(move=selected)
 
 
-def create_cli_mcts_flask_application(mcts_agent: CliMonteCarloTreeSearchAgent) -> Flask:
-    flask_application = Flask("Battlesnake CLI Search Budget")
+def create_cli_mcts_flask_application(
+    mcts_agent: CliMonteCarloTreeSearchAgent,
+) -> Flask:
+    app = Flask("Battlesnake CLI Search Budget")
 
-    @flask_application.get("/")
+    @app.get("/")
     def on_info_request():
         include_name = "kilab" in request.args
         return mcts_agent.get_agent_info_payload(include_name=include_name)
 
-    @flask_application.post("/start")
+    @app.post("/start")
     def on_start_request():
-        raw_payload = request.get_json()
-        cli_game_state = CliGameState(**raw_payload)
-        mcts_agent.handle_game_start(cli_game_state)
+        game_state = CliGameState(**request.get_json())
+        mcts_agent.handle_game_start(game_state)
         return "ok"
 
-    @flask_application.post("/move")
+    @app.post("/move")
     def on_move_request():
-        raw_payload = request.get_json()
-        cli_game_state = CliGameState(**raw_payload)
-        move_decision = mcts_agent.select_move(cli_game_state)
-        return move_decision.model_dump()
+        game_state = CliGameState(**request.get_json())
+        decision = mcts_agent.select_move(game_state)
+        return decision.model_dump()
 
-    @flask_application.post("/end")
+    @app.post("/end")
     def on_end_request():
-        raw_payload = request.get_json()
-        cli_game_state = CliGameState(**raw_payload)
-        mcts_agent.handle_game_end(cli_game_state)
+        game_state = CliGameState(**request.get_json())
+        mcts_agent.handle_game_end(game_state)
         return "ok"
 
-    return flask_application
+    return app
 
 
 if __name__ == "__main__":
-    server_port = int(os.environ.get("PORT", "8080"))
+    port = int(os.environ.get("PORT", "8080"))
     if len(sys.argv) > 1:
-        server_port = int(sys.argv[1])
+        port = int(sys.argv[1])
 
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
-    cli_mcts_agent = CliMonteCarloTreeSearchAgent()
-    cli_flask_application = create_cli_mcts_flask_application(cli_mcts_agent)
+    agent = CliMonteCarloTreeSearchAgent()
+    application = create_cli_mcts_flask_application(agent)
     print(
-        f"Running CLI Search Budget (N={cli_mcts_agent.rollout_iterations_budget}) "
-        f"at http://0.0.0.0:{server_port} (csv={cli_mcts_agent.csv_log_path})"
+        f"Running CLI Search Budget (N={agent.rollout_iterations_budget}) "
+        f"at http://0.0.0.0:{port} (csv={agent.csv_log_path})"
     )
-    cli_flask_application.run(host="0.0.0.0", port=server_port, debug=False)
+    application.run(host="0.0.0.0", port=port, debug=False)

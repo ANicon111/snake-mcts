@@ -2,10 +2,10 @@
 Head-to-head Round-Robin tournament runner comparing all 6 models:
   1) Random Baseline (`snake_random.py`)
   2) Baseline MCTS (`snake_cli_mcts.py`)
-  3) Search Budget Optimal (`N=10`, uncapped)
+  3) Search Budget Optimal (`N=100`, uncapped)
   4) UCB1 Tree Optimal (`C=1.414`, `0.25s`)
-  5) Epsilon-Greedy Optimal (`eps=0.2`, `0.040s`)
-  6) Combined MCTS (`UCB1 C=1.414` + `eps=0.2` + `0.25s`)
+  5) Epsilon-Greedy Optimal (`eps=0.2`, fixed `N=100`)
+  6) Combined MCTS (`UCB1 C=1.414` + `eps=0.2` + `N=100` uncapped + `0.25s`)
 
 With 6 models in Round-Robin (5 opponents each), `--games-per-model 400` runs
 80 games per pairing (40 with Snake A on :8080 and 40 swapped to :8081) across
@@ -106,10 +106,10 @@ OPTIMAL_CONTESTANTS: List[TournamentContestant] = [
     ),
     TournamentContestant(
         key="search_budget",
-        display_label="Search Budget Optimal (N=10, uncapped)",
+        display_label="Search Budget Optimal (N=100, uncapped)",
         script_key="search_budget",
         env={
-            "ROLLOUT_ITERATIONS_BUDGET": "10",
+            "ROLLOUT_ITERATIONS_BUDGET": "100",
             "ENFORCE_TIME_BUDGET": "0",
         },
     ),
@@ -125,25 +125,25 @@ OPTIMAL_CONTESTANTS: List[TournamentContestant] = [
     ),
     TournamentContestant(
         key="epsilon_greedy",
-        display_label="Epsilon-Greedy Optimal (eps=0.2, 0.040s)",
+        display_label="Epsilon-Greedy Optimal (eps=0.2, N=100 uncapped)",
         script_key="epsilon_greedy",
         env={
             "ROLLOUT_EPSILON": "0.2",
-            "ROLLOUT_BUDGET_PER_CANDIDATE_SECONDS": "0.040",
-            "ROLLOUT_ITERATIONS_BUDGET": "0",
+            "ROLLOUT_ITERATIONS_BUDGET": "100",
+            "ENFORCE_TIME_BUDGET": "0",
         },
     ),
     TournamentContestant(
         key="combined",
-        display_label="Combined MCTS (UCB1 C=1.414 + eps=0.2 + 0.25s)",
+        display_label="Combined MCTS (UCB1 C=1.414 + eps=0.2 + N=100 uncapped + 0.25s)",
         script_key="combined",
         env={
             "UCB1_EXPLORATION_C": "1.414",
             "ROLLOUT_EPSILON": "0.2",
             "ROLLOUT_GUIDED_FLOOD_FILL_CAP": "25",
             "TOTAL_MOVE_TIME_BUDGET_SECONDS": "0.25",
-            "MAX_UCB1_ITERATIONS": "0",
-            "ENFORCE_TIME_BUDGET": "1",
+            "MAX_UCB1_ITERATIONS": "100",
+            "ENFORCE_TIME_BUDGET": "0",
         },
         is_combined=True,
     ),

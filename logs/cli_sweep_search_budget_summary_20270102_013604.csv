@@ -1,0 +1,7 @@
+experiment,configuration,opponent,games,wins,losses,draws,win_rate_pct,mean_turns,mean_final_length,mean_avg_latency_ms,elimination_counts
+search_budget,N=10 (uncapped),mcts,50,39,11,0,78.0,272.6,28.44,10.154,"alive:39, eliminated:5, head-collision:1, snake-collision:1, snake-self-collision:4"
+search_budget,N=50 (uncapped),mcts,50,24,26,0,48.0,263.54,21.94,40.263,"alive:24, eliminated:16, head-collision:7, snake-collision:3"
+search_budget,"N=100 (default, uncapped)",mcts,50,21,29,0,42.0,242.3,20.74,82.423,"alive:21, eliminated:12, head-collision:12, snake-collision:2, snake-self-collision:3"
+search_budget,N=500 (uncapped),mcts,50,19,31,0,38.0,211.88,18.06,375.048,"alive:19, eliminated:17, head-collision:5, snake-collision:1, snake-self-collision:3, wall-collision:5"
+search_budget,N=1000 (uncapped),mcts,50,0,37,13,0.0,4.26,2.32,370.031,"eliminated:17, snake-self-collision:2, unknown:13, wall-collision:18"
+search_budget,N=1000 (0.15s capped),mcts,50,25,25,0,50.0,265.46,21.7,152.246,"alive:25, eliminated:9, head-collision:12, snake-self-collision:4"
